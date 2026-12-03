@@ -24,7 +24,7 @@ window.TRANSLATIONS = {
         exploreBranch: "Explore Branch",
         spouse: "Spouse/Partner",
         noSpouse: "No spouse listed",
-        childrenCount: "Children (3rd Gen)",
+        childrenCount: "Nietos (3rd Gen)",
         bisnietosCount: "Bisnietos (4th Gen)",
         editMember: "Edit Profile",
         whatsappContact: "Contact via WhatsApp",
@@ -128,7 +128,7 @@ window.TRANSLATIONS = {
         exploreBranch: "Explorar Rama",
         spouse: "Cónyuge / Pareja",
         noSpouse: "Sin cónyuge registrado",
-        childrenCount: "Hijos (3ra Gen)",
+        childrenCount: "Nietos (3ra Gen)",
         bisnietosCount: "Bisnietos (4ta Gen)",
         editMember: "Editar Perfil",
         whatsappContact: "Contactar por WhatsApp",
@@ -537,28 +537,12 @@ window.INITIAL_FAMILY_DATA = {
     // Seed Guestbook Messages
     messages: [
         {
-            id: 'msg-1',
-            author: 'Liliana Mandujano',
-            branch: 'Branch #3',
-            text: 'Que gran bendición volver a reunir a toda la familia en Tela. ¡Dios bendiga a nuestra querida Abuela Olga!',
-            timestamp: 'Aug 2, 2026',
-            likes: 12
-        },
-        {
             id: 'msg-2',
-            author: 'Carlos Mandujano Jr.',
-            branch: 'Branch #2',
+            author: 'Celeo Mandujano',
+            branch: 'Branch #8',
             text: 'Looking forward to celebrating our heritage and making new memories together at La Ensenada!',
             timestamp: 'Aug 3, 2026',
             likes: 8
-        },
-        {
-            id: 'msg-3',
-            author: 'Oscar Alfredo Matute',
-            branch: 'Branch #3',
-            text: '¡Listos para la gran fiesta de fin de año 2027! Un abrazo fuerte a todos los primos.',
-            timestamp: 'Aug 4, 2026',
-            likes: 15
         }
     ],
 

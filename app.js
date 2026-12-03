@@ -1,10 +1,75 @@
 const ReactObj = window.React || React;
 const { useState, useEffect, useMemo, useRef } = ReactObj;
 
+// --- ACTIVITY & DATE HELPERS ---
+const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+const EMAILJS_SERVICE_ID = "service_ii89aer";
+const EMAILJS_TREE_CHANGE_TEMPLATE_ID = "template_family_change";
+
+function toJsDate(val) {
+    if (!val) return null;
+    if (typeof val.toDate === 'function') return val.toDate();
+    if (typeof val === 'object' && typeof val.seconds === 'number') return new Date(val.seconds * 1000);
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? null : d;
+}
+
+function formatUpdatedDate(val) {
+    const d = toJsDate(val);
+    if (!d) return '';
+    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatActivityDateTime(val) {
+    const d = toJsDate(val);
+    if (!d) return '';
+    return d.toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function isWithinLast14Days(val) {
+    const d = toJsDate(val);
+    if (!d) return false;
+    const diff = Date.now() - d.getTime();
+    return diff >= -60000 && diff <= FOURTEEN_DAYS_MS;
+}
+
+function hasRecentBranchActivity(sibling) {
+    if (!sibling) return false;
+    if (isWithinLast14Days(sibling.updatedAt)) return true;
+    if (sibling.children) {
+        for (const child of sibling.children) {
+            if (isWithinLast14Days(child.updatedAt)) return true;
+            if (child.children) {
+                for (const gchild of child.children) {
+                    if (isWithinLast14Days(gchild.updatedAt)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function getSavedEditorName() {
+    try {
+        return localStorage.getItem('mandujano_editor_name') || '';
+    } catch (_) {
+        return '';
+    }
+}
+
+function persistEditorName(name) {
+    try {
+        if (name && name.trim()) {
+            localStorage.setItem('mandujano_editor_name', name.trim());
+        }
+    } catch (_) {}
+}
+
 // --- MAIN APP COMPONENT ---
 function App() {
     const [lang, setLang] = useState('en');
     const [isBackupModalOpen, setIsBackupModalOpen] = useState(false);
+    const [isRecentChangesOpen, setIsRecentChangesOpen] = useState(false);
     
     // Global Avatar Lightbox Preview State
     const [previewAvatarPerson, setPreviewAvatarPerson] = useState(null);
@@ -19,6 +84,7 @@ function App() {
     const [rsvps, setRsvps] = useState(INITIAL_FAMILY_DATA.rsvps || []);
     const [messages, setMessages] = useState(INITIAL_FAMILY_DATA.messages || []);
     const [memories, setMemories] = useState(INITIAL_FAMILY_DATA.memories || []);
+    const [activityLog, setActivityLog] = useState([]);
 
     const [activeTab, setActiveTab] = useState('tree');
     const [selectedSiblingId, setSelectedSiblingId] = useState(null);
@@ -106,7 +172,16 @@ function App() {
             }, (err) => console.error("Memories sync error:", err))
         );
 
-        // E. Fetch Admin Config Passphrase
+        // E. Activity Log Independent Collection Listener (Last 50 newest first)
+        unsubs.push(
+            window.db.collection('activity').orderBy('createdAt', 'desc').limit(50).onSnapshot((querySnap) => {
+                const items = [];
+                querySnap.forEach((doc) => items.push({ id: doc.id, ...doc.data() }));
+                setActivityLog(items);
+            }, (err) => console.error("Activity sync error:", err))
+        );
+
+        // F. Fetch Admin Config Passphrase
         window.db.collection('reunion').doc('adminConfig').get()
             .then((doc) => {
                 if (doc.exists && doc.data().adminPin) {
@@ -144,19 +219,98 @@ function App() {
         }
     };
 
-    // Calculate Counts for Abuela Olga's Living Legacy Counter
+    // Write Activity Entry, Stamp Member Record with Server Timestamp, Save Tree, and Send One Non-Blocking EmailJS Notification
+    const commitMemberChange = async (nextTree, targetRecord, { personId, personName, whatChanged, updatedBy, thumbnail }) => {
+        const cleanEditor = (updatedBy || '').trim() || 'unknown';
+        if (cleanEditor !== 'unknown') persistEditorName(cleanEditor);
+
+        let serverTimestampIso = new Date().toISOString();
+
+        if (targetRecord) {
+            targetRecord.updatedAt = serverTimestampIso;
+            targetRecord.updatedBy = cleanEditor;
+            targetRecord.whatChanged = whatChanged;
+        }
+
+        // Update UI optimistically
+        setFamilyTree(nextTree);
+
+        const activityPayload = {
+            personId: personId || '',
+            personName: personName || 'Family Member',
+            whatChanged: whatChanged || 'profile edited',
+            updatedBy: cleanEditor,
+            thumbnail: thumbnail || null
+        };
+
+        if (window.db) {
+            try {
+                setIsSyncing(true);
+                const actRef = await window.db.collection('activity').add({
+                    ...activityPayload,
+                    createdAt: window.firebase.firestore.FieldValue.serverTimestamp(),
+                    clientTimestamp: serverTimestampIso
+                });
+                try {
+                    const actSnap = await actRef.get();
+                    const ts = actSnap.exists && actSnap.data() ? actSnap.data().createdAt : null;
+                    if (ts && typeof ts.toDate === 'function') {
+                        serverTimestampIso = ts.toDate().toISOString();
+                        if (targetRecord) {
+                            targetRecord.updatedAt = serverTimestampIso;
+                            setFamilyTree(JSON.parse(JSON.stringify(nextTree)));
+                        }
+                    }
+                } catch (_) {}
+
+                await window.db.collection('reunion').doc('familyTree').set(nextTree);
+                setIsSyncing(false);
+            } catch (err) {
+                console.error("Error saving change:", err);
+                setIsSyncing(false);
+                showToast(lang === 'es' ? 'Error al guardar en la nube.' : 'Cloud save failed.', 'error');
+                return;
+            }
+        } else {
+            setActivityLog(prev => [{ id: `act-${Date.now()}`, ...activityPayload, createdAt: serverTimestampIso }, ...prev].slice(0, 50));
+        }
+
+        // Send at most one non-blocking EmailJS notification per save
+        try {
+            if (window.emailjs) {
+                window.emailjs.send(
+                    EMAILJS_SERVICE_ID,
+                    EMAILJS_TREE_CHANGE_TEMPLATE_ID,
+                    {
+                        updated_by: cleanEditor,
+                        person_name: activityPayload.personName,
+                        what_changed: activityPayload.whatChanged,
+                        changed_at: formatActivityDateTime(serverTimestampIso) || new Date().toLocaleString()
+                    }
+                ).catch((emailErr) => console.warn("EmailJS tree change notification failed:", emailErr));
+            }
+        } catch (emailErr) {
+            console.warn("EmailJS notification error:", emailErr);
+        }
+    };
+
+    // Calculate Counts for Abuela Olga's Living Legacy Counter (Pets excluded)
     const legacyCounts = useMemo(() => {
-        let gen2Count = familyTree.sisters.length + familyTree.brothers.length;
+        const nonPetSisters = familyTree.sisters.filter(s => !s.isPet);
+        const nonPetBrothers = familyTree.brothers.filter(b => !b.isPet);
+        let gen2Count = nonPetSisters.length + nonPetBrothers.length;
         let gen3Count = 0;
         let gen4Count = 0;
 
         const allSiblings = [...familyTree.sisters, ...familyTree.brothers];
         allSiblings.forEach(sib => {
             if (sib.children) {
-                gen3Count += sib.children.length;
                 sib.children.forEach(child => {
+                    if (!child.isPet) gen3Count += 1;
                     if (child.children) {
-                        gen4Count += child.children.length;
+                        child.children.forEach(gchild => {
+                            if (!gchild.isPet) gen4Count += 1;
+                        });
                     }
                 });
             }
@@ -174,23 +328,64 @@ function App() {
     }, [familyTree]);
 
     // Universal Photo Upload Handler (Cloud Storage URL)
-    const updatePersonPhoto = (personId, newPhotoDataUrl) => {
+    const updatePersonPhoto = async (personId, newPhotoDataUrl, editorName = '') => {
         const next = JSON.parse(JSON.stringify(familyTree));
+        const isSpouse = personId.endsWith('-spouse');
+        const whatChanged = isSpouse ? 'spouse photo' : 'new photo';
+        let targetRecord = null;
+        let targetName = 'Family Member';
 
-        if (next.patriarch.id === personId) { next.patriarch.photo = newPhotoDataUrl; }
-        else if (next.matriarch.id === personId) { next.matriarch.photo = newPhotoDataUrl; }
-        else {
-            const updateList = (list) => {
+        if (next.patriarch.id === personId) {
+            next.patriarch.photo = newPhotoDataUrl;
+            targetRecord = next.patriarch;
+            targetName = next.patriarch.name;
+        } else if (next.matriarch.id === personId) {
+            next.matriarch.photo = newPhotoDataUrl;
+            targetRecord = next.matriarch;
+            targetName = next.matriarch.name;
+        } else {
+            const findAndUpdate = (list) => {
                 for (let sib of list) {
-                    if (sib.id === personId) { sib.photo = newPhotoDataUrl; return true; }
-                    if (sib.id + '-spouse' === personId) { sib.spousePhoto = newPhotoDataUrl; return true; }
+                    if (sib.id === personId) {
+                        sib.photo = newPhotoDataUrl;
+                        targetRecord = sib;
+                        targetName = sib.name;
+                        return true;
+                    }
+                    if (sib.id + '-spouse' === personId) {
+                        sib.spousePhoto = newPhotoDataUrl;
+                        targetRecord = sib;
+                        targetName = sib.spouse ? `${sib.name} (${sib.spouse})` : sib.name;
+                        return true;
+                    }
                     if (sib.children) {
                         for (let child of sib.children) {
-                            if (child.id === personId) { child.photo = newPhotoDataUrl; return true; }
-                            if (child.id + '-spouse' === personId) { child.spousePhoto = newPhotoDataUrl; return true; }
+                            if (child.id === personId) {
+                                child.photo = newPhotoDataUrl;
+                                targetRecord = child;
+                                targetName = child.name || '3rd Gen Nieto';
+                                return true;
+                            }
+                            if (child.id + '-spouse' === personId) {
+                                child.spousePhoto = newPhotoDataUrl;
+                                targetRecord = child;
+                                targetName = child.spouse ? `${child.name} (${child.spouse})` : (child.name || '3rd Gen Nieto');
+                                return true;
+                            }
                             if (child.children) {
                                 for (let gchild of child.children) {
-                                    if (gchild.id === personId) { gchild.photo = newPhotoDataUrl; return true; }
+                                    if (gchild.id === personId) {
+                                        gchild.photo = newPhotoDataUrl;
+                                        targetRecord = gchild;
+                                        targetName = gchild.name || '4th Gen Bisnieto';
+                                        return true;
+                                    }
+                                    if (gchild.id + '-spouse' === personId) {
+                                        gchild.spousePhoto = newPhotoDataUrl;
+                                        targetRecord = gchild;
+                                        targetName = gchild.spouse ? `${gchild.name} (${gchild.spouse})` : (gchild.name || '4th Gen Bisnieto');
+                                        return true;
+                                    }
                                 }
                             }
                         }
@@ -199,30 +394,38 @@ function App() {
                 return false;
             };
 
-            if (!updateList(next.sisters)) {
-                updateList(next.brothers);
+            if (!findAndUpdate(next.sisters)) {
+                findAndUpdate(next.brothers);
             }
         }
 
-        saveTreeToCloud(next);
+        await commitMemberChange(next, targetRecord, {
+            personId,
+            personName: targetName,
+            whatChanged,
+            updatedBy: editorName,
+            thumbnail: newPhotoDataUrl
+        });
         showToast(lang === 'es' ? '¡Foto subida a la nube exitosamente!' : 'Photo uploaded to cloud successfully!', 'success');
     };
 
     // Inline Member Profile Attribute Update Handler
-    const handleUpdateMemberProfile = (memberId, updatedFields) => {
+    const handleUpdateMemberProfile = async (memberId, updatedFields, editorName = '') => {
         const next = JSON.parse(JSON.stringify(familyTree));
-        if (next.patriarch.id === memberId) { Object.assign(next.patriarch, updatedFields); }
-        else if (next.matriarch.id === memberId) { Object.assign(next.matriarch, updatedFields); }
+        let targetRecord = null;
+
+        if (next.patriarch.id === memberId) { targetRecord = next.patriarch; }
+        else if (next.matriarch.id === memberId) { targetRecord = next.matriarch; }
         else {
-            const updateList = (list) => {
+            const findTarget = (list) => {
                 for (let sib of list) {
-                    if (sib.id === memberId) { Object.assign(sib, updatedFields); return true; }
+                    if (sib.id === memberId) { targetRecord = sib; return true; }
                     if (sib.children) {
                         for (let child of sib.children) {
-                            if (child.id === memberId) { Object.assign(child, updatedFields); return true; }
+                            if (child.id === memberId) { targetRecord = child; return true; }
                             if (child.children) {
                                 for (let gchild of child.children) {
-                                    if (gchild.id === memberId) { Object.assign(gchild, updatedFields); return true; }
+                                    if (gchild.id === memberId) { targetRecord = gchild; return true; }
                                 }
                             }
                         }
@@ -231,12 +434,55 @@ function App() {
                 return false;
             };
 
-            if (!updateList(next.sisters)) {
-                updateList(next.brothers);
+            if (!findTarget(next.sisters)) {
+                findTarget(next.brothers);
             }
         }
 
-        saveTreeToCloud(next);
+        if (!targetRecord) return;
+
+        // Detect what changed before mutating
+        const changes = [];
+        let changedThumb = null;
+        if (updatedFields.name !== undefined && updatedFields.name !== (targetRecord.name || '')) {
+            changes.push('name edited');
+        }
+        if (updatedFields.spouse !== undefined && updatedFields.spouse !== (targetRecord.spouse || '')) {
+            changes.push('spouse edited');
+        }
+        if (updatedFields.photo !== undefined && updatedFields.photo !== (targetRecord.photo || '')) {
+            changes.push('new photo');
+            changedThumb = updatedFields.photo || null;
+        }
+        if (updatedFields.spousePhoto !== undefined && updatedFields.spousePhoto !== (targetRecord.spousePhoto || '')) {
+            changes.push('spouse photo');
+            if (!changedThumb) changedThumb = updatedFields.spousePhoto || null;
+        }
+        if (updatedFields.isPet !== undefined && Boolean(updatedFields.isPet) !== Boolean(targetRecord.isPet)) {
+            changes.push('pet flag updated');
+        }
+        if (updatedFields.whatsapp !== undefined && updatedFields.whatsapp !== (targetRecord.whatsapp || '')) {
+            changes.push('WhatsApp edited');
+        }
+        if ((updatedFields.age !== undefined && updatedFields.age !== targetRecord.age) ||
+            (updatedFields.gender !== undefined && updatedFields.gender !== targetRecord.gender)) {
+            changes.push('details edited');
+        }
+        if (updatedFields.note !== undefined && updatedFields.note !== (targetRecord.note || '')) {
+            changes.push('note edited');
+        }
+
+        const whatChanged = changes.length > 0 ? changes.join(', ') : 'profile edited';
+
+        Object.assign(targetRecord, updatedFields);
+
+        await commitMemberChange(next, targetRecord, {
+            personId: memberId,
+            personName: targetRecord.name || 'Family Member',
+            whatChanged,
+            updatedBy: editorName,
+            thumbnail: changedThumb
+        });
         showToast(lang === 'es' ? '¡Perfil actualizado en la nube!' : 'Profile updated in cloud!', 'success');
     };
 
@@ -247,58 +493,81 @@ function App() {
         return all.find(s => s.id === selectedSiblingId) || null;
     }, [selectedSiblingId, familyTree]);
 
-    // Add 3rd Gen Child
-    const handleAdd3rdGen = (siblingId, newChild) => {
+    // Add 3rd Gen Nieto
+    const handleAdd3rdGen = async (siblingId, newChild, editorName = '') => {
         const next = JSON.parse(JSON.stringify(familyTree));
+        let createdRecord = null;
         const findAndAdd = (list) => {
             const sib = list.find(s => s.id === siblingId);
             if (sib) {
                 if (!sib.children) sib.children = [];
-                sib.children.push({
+                createdRecord = {
                     id: `gen3-${siblingId}-${Date.now()}`,
                     name: newChild.name,
                     spouse: newChild.spouse || '',
+                    spousePhoto: newChild.spousePhoto || '',
                     whatsapp: newChild.whatsapp || '',
                     note: newChild.note || '',
+                    isPet: Boolean(newChild.isPet),
                     gen: 3,
                     photo: newChild.photo || '',
                     children: []
-                });
+                };
+                sib.children.push(createdRecord);
                 return true;
             }
             return false;
         };
         if (!findAndAdd(next.sisters)) findAndAdd(next.brothers);
-        saveTreeToCloud(next);
-        showToast(`Added ${newChild.name} to 3rd Generation!`, 'success');
+
+        await commitMemberChange(next, createdRecord, {
+            personId: createdRecord ? createdRecord.id : '',
+            personName: newChild.name,
+            whatChanged: 'new member added',
+            updatedBy: editorName,
+            thumbnail: newChild.photo || newChild.spousePhoto || null
+        });
+        showToast(`Added ${newChild.name} to 3rd Generation (Nietos)!`, 'success');
     };
 
-    // Add 4th Gen Great-Grandchild
-    const handleAdd4thGen = (siblingId, parent3rdGenId, newGChild) => {
+    // Add 4th Gen Bisnieto
+    const handleAdd4thGen = async (siblingId, parent3rdGenId, newGChild, editorName = '') => {
         const next = JSON.parse(JSON.stringify(familyTree));
+        let createdRecord = null;
         const findAndAdd = (list) => {
             const sib = list.find(s => s.id === siblingId);
             if (sib && sib.children) {
                 const parent = sib.children.find(c => c.id === parent3rdGenId);
                 if (parent) {
                     if (!parent.children) parent.children = [];
-                    parent.children.push({
+                    createdRecord = {
                         id: `gen4-${parent3rdGenId}-${Date.now()}`,
                         name: newGChild.name,
                         age: parseInt(newGChild.age) || 0,
                         gender: newGChild.gender || 'male',
+                        spouse: newGChild.spouse || '',
+                        spousePhoto: newGChild.spousePhoto || '',
                         whatsapp: newGChild.whatsapp || '',
+                        isPet: Boolean(newGChild.isPet),
                         gen: 4,
                         photo: newGChild.photo || ''
-                    });
+                    };
+                    parent.children.push(createdRecord);
                     return true;
                 }
             }
             return false;
         };
         if (!findAndAdd(next.sisters)) findAndAdd(next.brothers);
-        saveTreeToCloud(next);
-        showToast(`Added ${newGChild.name} to 4th Generation!`, 'success');
+
+        await commitMemberChange(next, createdRecord, {
+            personId: createdRecord ? createdRecord.id : '',
+            personName: newGChild.name,
+            whatChanged: 'new member added',
+            updatedBy: editorName,
+            thumbnail: newGChild.photo || newGChild.spousePhoto || null
+        });
+        showToast(`Added ${newGChild.name} to 4th Generation (Bisnietos)!`, 'success');
     };
 
     // Admin Protected Deletion Handler
@@ -600,7 +869,7 @@ function App() {
 
             {/* UNIFIED HERO CONTAINER */}
             <header 
-                className="relative bg-slate-900 text-white bg-cover bg-center border-b border-tropical-700/50 shadow-2xl pb-12"
+                className={`relative bg-slate-900 text-white bg-cover bg-center border-b border-tropical-700/50 shadow-2xl ${activeTab === 'tree' ? 'pb-12' : 'pb-2'}`}
                 style={{
                     backgroundImage: `linear-gradient(to bottom, rgba(15, 23, 42, 0.45) 0%, rgba(15, 23, 42, 0.82) 70%, rgba(15, 23, 42, 0.98) 100%), url(la_ensenada_hero.jpg)`
                 }}
@@ -721,6 +990,7 @@ function App() {
                         </div>
                     </div>
 
+                    {activeTab === 'tree' && (<>
                     {/* REUNION TITLE & DATES CENTERPIECE */}
                     <div className="text-center pt-8 pb-6">
                         <div className="inline-flex items-center gap-2 bg-gradient-to-r from-amber-500/20 via-tropical-500/20 to-amber-500/20 text-amber-300 border border-amber-400/40 px-4 py-1.5 rounded-full text-xs font-bold uppercase tracking-widest shadow-lg mb-3">
@@ -809,12 +1079,20 @@ function App() {
                                         size="xl" 
                                         gender="female"
                                     />
-                                    <h3 className="font-serif-title font-bold text-base sm:text-lg text-white mt-2">
-                                        {matriarch.name}
+                                    <h3 className="font-serif-title font-bold text-base sm:text-lg text-white mt-2 flex items-center gap-1.5">
+                                        <span>{matriarch.name}</span>
+                                        {isWithinLast14Days(matriarch.updatedAt) && (
+                                            <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 px-1.5 py-0.5 rounded-full">New</span>
+                                        )}
                                     </h3>
                                     <span className="text-[11px] bg-emerald-500/20 text-emerald-300 font-semibold px-2 py-0.5 rounded-full border border-emerald-500/30">
                                         {matriarch.status} (Age {matriarch.age})
                                     </span>
+                                    {matriarch.updatedAt && (
+                                        <span className="text-[10px] text-slate-400 mt-1">
+                                            Updated {formatUpdatedDate(matriarch.updatedAt)}
+                                        </span>
+                                    )}
                                 </div>
 
                                 <div className="text-amber-400 font-serif-title text-2xl font-bold">
@@ -829,12 +1107,20 @@ function App() {
                                         size="xl" 
                                         gender="male"
                                     />
-                                    <h3 className="font-serif-title font-bold text-base sm:text-lg text-white mt-2">
-                                        {patriarch.name}
+                                    <h3 className="font-serif-title font-bold text-base sm:text-lg text-white mt-2 flex items-center gap-1.5">
+                                        <span>{patriarch.name}</span>
+                                        {isWithinLast14Days(patriarch.updatedAt) && (
+                                            <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 px-1.5 py-0.5 rounded-full">New</span>
+                                        )}
                                     </h3>
                                     <span className="text-[11px] bg-slate-700 text-slate-300 font-semibold px-2 py-0.5 rounded-full">
                                         {patriarch.status} ✝
                                     </span>
+                                    {patriarch.updatedAt && (
+                                        <span className="text-[10px] text-slate-400 mt-1">
+                                            Updated {formatUpdatedDate(patriarch.updatedAt)}
+                                        </span>
+                                    )}
                                 </div>
                             </div>
 
@@ -844,6 +1130,7 @@ function App() {
                         </div>
                     </div>
 
+                    </>)}
                 </div>
             </header>
 
@@ -920,8 +1207,8 @@ function App() {
                     onUpdatePhoto={updatePersonPhoto}
                     onOpenPreview={(p, g) => setPreviewAvatarPerson({ ...p, gender: g })}
                     onUpdateProfile={handleUpdateMemberProfile}
-                    onAdd3rdGen={(newChild) => handleAdd3rdGen(selectedSibling.id, newChild)}
-                    onAdd4thGen={(parent3rdId, newGChild) => handleAdd4thGen(selectedSibling.id, parent3rdId, newGChild)}
+                    onAdd3rdGen={(newChild, editorName) => handleAdd3rdGen(selectedSibling.id, newChild, editorName)}
+                    onAdd4thGen={(parent3rdId, newGChild, editorName) => handleAdd4thGen(selectedSibling.id, parent3rdId, newGChild, editorName)}
                     onRequestDeleteMember={(targetId, gen) => requestDeleteMember(selectedSibling.id, targetId, gen)}
                     t={t}
                     lang={lang}
@@ -975,12 +1262,21 @@ function App() {
                 </div>
             )}
 
-            {/* FOOTER WITH ADMIN BACKUP LOCK */}
+            {/* FOOTER WITH RECENT CHANGES LINK & ADMIN BACKUP LOCK */}
             <footer className="bg-slate-900 text-slate-400 py-8 border-t border-slate-800 text-center text-xs mt-12">
                 <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-4">
-                    <div className="flex items-center space-x-2">
+                    <div className="flex items-center space-x-2 flex-wrap justify-center">
                         <i className="fa-solid fa-heart text-rose-500"></i>
                         <span>Mandujano Family Reunion Platform 2027–2028</span>
+                        <span className="text-slate-600">•</span>
+                        <button
+                            type="button"
+                            onClick={() => setIsRecentChangesOpen(true)}
+                            className="text-tropical-400 hover:text-amber-300 font-semibold underline-offset-2 hover:underline transition inline-flex items-center gap-1"
+                        >
+                            <i className="fa-solid fa-clock-rotate-left"></i>
+                            <span>Recent changes</span>
+                        </button>
                         <button 
                             type="button"
                             onClick={() => {
@@ -1003,11 +1299,112 @@ function App() {
                 </div>
             </footer>
 
+            {/* RECENT CHANGES PANEL MODAL */}
+            <RecentChangesModal 
+                isOpen={isRecentChangesOpen}
+                onClose={() => setIsRecentChangesOpen(false)}
+                activityLog={activityLog}
+            />
+
             {/* ADMIN BACKUP / RESTORE MODAL */}
             <AdminBackupModal 
                 isOpen={isBackupModalOpen} 
                 onClose={() => setIsBackupModalOpen(false)} 
             />
+        </div>
+    );
+}
+
+// --- RECENT CHANGES PANEL MODAL ---
+function RecentChangesModal({ isOpen, onClose, activityLog }) {
+    if (!isOpen) return null;
+
+    return (
+        <div 
+            className="fixed inset-0 z-[115] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-4"
+            onClick={onClose}
+        >
+            <div 
+                className="bg-white rounded-3xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div className="bg-gradient-to-r from-caribbean-dark to-tropical-900 text-white p-5 flex items-center justify-between">
+                    <div>
+                        <h3 className="text-lg font-bold font-serif-title flex items-center gap-2">
+                            <i className="fa-solid fa-clock-rotate-left text-amber-400"></i>
+                            Recent changes
+                        </h3>
+                        <p className="text-xs text-tropical-200 mt-0.5">
+                            Last {Math.min(activityLog.length, 50)} family tree updates, newest first
+                        </p>
+                    </div>
+                    <button 
+                        type="button"
+                        onClick={onClose}
+                        className="text-slate-300 hover:text-white bg-white/10 w-8 h-8 rounded-full flex items-center justify-center transition"
+                    >
+                        <i className="fa-solid fa-xmark"></i>
+                    </button>
+                </div>
+
+                <div className="p-5 max-h-[65vh] overflow-y-auto custom-scrollbar space-y-3">
+                    {(!activityLog || activityLog.length === 0) ? (
+                        <div className="text-center py-10 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+                            <i className="fa-solid fa-clock-rotate-left text-3xl text-slate-300 mb-2"></i>
+                            <p className="text-xs text-slate-500 font-medium">No recent changes recorded yet.</p>
+                        </div>
+                    ) : (
+                        activityLog.slice(0, 50).map((entry) => {
+                            const dateTimeLabel = formatActivityDateTime(entry.createdAt || entry.clientTimestamp);
+                            return (
+                                <div key={entry.id} className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 flex items-center justify-between gap-3">
+                                    <div className="flex items-center gap-3 min-w-0">
+                                        {entry.thumbnail ? (
+                                            <img 
+                                                src={entry.thumbnail} 
+                                                alt={entry.personName} 
+                                                className="w-11 h-11 rounded-xl object-cover border border-amber-300 shrink-0 shadow-sm"
+                                            />
+                                        ) : (
+                                            <div className="w-11 h-11 rounded-xl bg-tropical-100 text-tropical-700 flex items-center justify-center shrink-0 border border-tropical-200">
+                                                <i className="fa-solid fa-pen-to-square text-sm"></i>
+                                            </div>
+                                        )}
+                                        <div className="min-w-0">
+                                            <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                                                {entry.personName}
+                                            </p>
+                                            <p className="text-xs text-slate-600 mt-0.5">
+                                                <span className="inline-block bg-emerald-100 text-emerald-800 border border-emerald-200 font-semibold px-2 py-0.5 rounded-full text-[10px] mr-1.5">
+                                                    {entry.whatChanged}
+                                                </span>
+                                                <span className="text-[11px] text-slate-500">
+                                                    by <strong>{entry.updatedBy || 'unknown'}</strong>
+                                                </span>
+                                            </p>
+                                        </div>
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                        <span className="text-[10px] text-slate-400 font-medium block">
+                                            {dateTimeLabel}
+                                        </span>
+                                    </div>
+                                </div>
+                            );
+                        })
+                    )}
+                </div>
+
+                <div className="bg-slate-50 p-4 border-t border-slate-200 text-right">
+                    <button 
+                        type="button"
+                        onClick={onClose}
+                        className="bg-slate-800 hover:bg-slate-900 text-white px-5 py-2 rounded-xl text-xs font-bold transition shadow"
+                    >
+                        Close
+                    </button>
+                </div>
+            </div>
         </div>
     );
 }
@@ -1064,6 +1461,7 @@ function AvatarCropperModal({ imageSrc, onCropComplete, onCancel }) {
     const [offset, setOffset] = useState({ x: 0, y: 0 });
     const [isDragging, setIsDragging] = useState(false);
     const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
+    const [editorName, setEditorName] = useState(getSavedEditorName);
     const imgRef = useRef(null);
 
     const handleMouseDown = (e) => {
@@ -1125,7 +1523,7 @@ function AvatarCropperModal({ imageSrc, onCropComplete, onCancel }) {
         );
 
         canvas.toBlob((blob) => {
-            onCropComplete(blob, canvas.toDataURL('image/jpeg', 0.88));
+            onCropComplete(blob, canvas.toDataURL('image/jpeg', 0.88), editorName);
         }, 'image/jpeg', 0.88);
     };
 
@@ -1191,6 +1589,20 @@ function AvatarCropperModal({ imageSrc, onCropComplete, onCancel }) {
                     />
                 </div>
 
+                {/* Editor Name Input */}
+                <div className="mt-3 px-1">
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">
+                        Your Name (Optional)
+                    </label>
+                    <input 
+                        type="text"
+                        value={editorName}
+                        onChange={(e) => setEditorName(e.target.value)}
+                        placeholder="Who is uploading? (defaults to unknown)"
+                        className="w-full text-xs p-2 rounded-xl bg-slate-800 text-white border border-slate-700 focus:border-amber-400 outline-none"
+                    />
+                </div>
+
                 {/* Action Buttons */}
                 <div className="grid grid-cols-2 gap-2 mt-4 pt-2 border-t border-slate-800">
                     <button 
@@ -1236,7 +1648,7 @@ function UniversalAvatar({ person, onUpdatePhoto, onOpenPreview, size = 'md', cl
         reader.readAsDataURL(file);
     };
 
-    const handleCropComplete = async (croppedBlob, croppedDataUrl) => {
+    const handleCropComplete = async (croppedBlob, croppedDataUrl, editorName = '') => {
         setRawImageSource(null);
         try {
             setUploading(true);
@@ -1244,9 +1656,9 @@ function UniversalAvatar({ person, onUpdatePhoto, onOpenPreview, size = 'md', cl
                 const storageRef = window.storage.ref(`avatars/${person.id}_${Date.now()}.jpg`);
                 const snapshot = await storageRef.put(croppedBlob);
                 const downloadURL = await snapshot.ref.getDownloadURL();
-                onUpdatePhoto(person.id, downloadURL);
+                await onUpdatePhoto(person.id, downloadURL, editorName);
             } else {
-                onUpdatePhoto(person.id, croppedDataUrl);
+                await onUpdatePhoto(person.id, croppedDataUrl, editorName);
             }
             setUploading(false);
         } catch (err) {
@@ -1407,13 +1819,16 @@ function SymmetricalTreeView({ familyData, onSelectSibling, onUpdatePhoto, onOpe
 
 // --- SIBLING CARD COMPONENT ---
 function SiblingCard({ sibling, onSelectSibling, onUpdatePhoto, onOpenPreview, type, t }) {
-    const gen3Count = sibling.children ? sibling.children.length : 0;
+    const gen3Count = sibling.children ? sibling.children.filter(c => !c.isPet).length : 0;
     let gen4Count = 0;
     if (sibling.children) {
         sibling.children.forEach(c => {
-            if (c.children) gen4Count += c.children.length;
+            if (c.children) gen4Count += c.children.filter(gc => !gc.isPet).length;
         });
     }
+
+    const cardIsNew = isWithinLast14Days(sibling.updatedAt);
+    const branchIsNew = hasRecentBranchActivity(sibling);
 
     const badgeColor = type === 'sister' 
         ? 'bg-rose-100 text-rose-800 border-rose-200' 
@@ -1426,17 +1841,27 @@ function SiblingCard({ sibling, onSelectSibling, onUpdatePhoto, onOpenPreview, t
                     #{sibling.order}
                 </div>
 
-                <UniversalAvatar 
-                    person={sibling} 
-                    onUpdatePhoto={onUpdatePhoto} 
-                    onOpenPreview={onOpenPreview}
-                    size="md" 
-                    gender={type === 'sister' ? 'female' : 'male'}
-                />
+                <div className="flex items-center gap-1.5 shrink-0">
+                    <UniversalAvatar 
+                        person={sibling} 
+                        onUpdatePhoto={onUpdatePhoto} 
+                        onOpenPreview={onOpenPreview}
+                        size="md" 
+                        gender={type === 'sister' ? 'female' : 'male'}
+                    />
+                </div>
 
                 <div className="min-w-0 flex-1">
-                    <h4 className="font-bold text-slate-900 group-hover:text-tropical-700 transition-colors text-sm sm:text-base flex items-center gap-2 truncate">
+                    <h4 className="font-bold text-slate-900 group-hover:text-tropical-700 transition-colors text-sm sm:text-base flex items-center gap-1.5 truncate">
                         <span className="truncate">{sibling.name}</span>
+                        {sibling.isPet && (
+                            <i className="fa-solid fa-paw text-amber-600 text-xs shrink-0" title="Pet"></i>
+                        )}
+                        {cardIsNew && (
+                            <span className="text-[10px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded-full shrink-0">
+                                New
+                            </span>
+                        )}
                         {sibling.whatsapp && (
                             <a 
                                 href={`https://wa.me/${sibling.whatsapp.replace(/[^0-9]/g, '')}`} 
@@ -1471,6 +1896,11 @@ function SiblingCard({ sibling, onSelectSibling, onUpdatePhoto, onOpenPreview, t
                             </span>
                         )}
                     </div>
+                    {sibling.updatedAt && (
+                        <p className="text-[10px] text-slate-400 mt-1">
+                            Updated {formatUpdatedDate(sibling.updatedAt)}
+                        </p>
+                    )}
                 </div>
             </div>
 
@@ -1479,6 +1909,11 @@ function SiblingCard({ sibling, onSelectSibling, onUpdatePhoto, onOpenPreview, t
                 className="w-full sm:w-auto shrink-0 bg-tropical-50 hover:bg-tropical-500 text-tropical-700 hover:text-white px-3.5 py-2 rounded-xl text-xs font-semibold border border-tropical-200 hover:border-tropical-500 transition flex items-center justify-center gap-1.5 shadow-sm"
             >
                 <span>{t.exploreBranch}</span>
+                {branchIsNew && (
+                    <span className="text-[9px] font-bold bg-emerald-500 text-white px-1.5 py-0.5 rounded-full leading-none">
+                        New
+                    </span>
+                )}
                 <i className="fa-solid fa-chevron-right text-[10px]"></i>
             </button>
         </div>
@@ -1489,6 +1924,8 @@ function SiblingCard({ sibling, onSelectSibling, onUpdatePhoto, onOpenPreview, t
 function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, onUpdateProfile, onAdd3rdGen, onAdd4thGen, onRequestDeleteMember, t, lang }) {
     const [showAdd3rdModal, setShowAdd3rdModal] = useState(false);
     const [selectedParentFor4th, setSelectedParentFor4th] = useState(null);
+    const [editorName, setEditorName] = useState(getSavedEditorName);
+    const [uploadingField, setUploadingField] = useState(null);
 
     // Sibling Edit State
     const [isEditingSibling, setIsEditingSibling] = useState(false);
@@ -1496,6 +1933,7 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
     const [editedSibSpouse, setEditedSibSpouse] = useState(sibling.spouse || '');
     const [editedSibWhatsapp, setEditedSibWhatsapp] = useState(sibling.whatsapp || '');
     const [editedSibNote, setEditedSibNote] = useState(sibling.note || '');
+    const [editedSibIsPet, setEditedSibIsPet] = useState(Boolean(sibling.isPet));
 
     // Descendant Edit State (3rd & 4th Gen)
     const [editingMember, setEditingMember] = useState(null);
@@ -1505,6 +1943,7 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
         setEditedSibSpouse(sibling.spouse || '');
         setEditedSibWhatsapp(sibling.whatsapp || '');
         setEditedSibNote(sibling.note || '');
+        setEditedSibIsPet(Boolean(sibling.isPet));
         setIsEditingSibling(false);
     }, [sibling]);
 
@@ -1513,8 +1952,9 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
             name: editedSibName,
             spouse: editedSibSpouse,
             whatsapp: editedSibWhatsapp,
-            note: editedSibNote
-        });
+            note: editedSibNote,
+            isPet: Boolean(editedSibIsPet)
+        }, editorName);
         setIsEditingSibling(false);
     };
 
@@ -1523,59 +1963,87 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
         if (!editingMember) return;
         const updates = {
             name: editingMember.name,
-            whatsapp: editingMember.whatsapp
+            spouse: editingMember.spouse || '',
+            photo: editingMember.photo || '',
+            spousePhoto: editingMember.spousePhoto || '',
+            whatsapp: editingMember.whatsapp || '',
+            isPet: Boolean(editingMember.isPet)
         };
-        if (editingMember.gen === 3) {
-            updates.spouse = editingMember.spouse;
-        } else if (editingMember.gen === 4) {
+        if (editingMember.gen === 4) {
             updates.age = parseInt(editingMember.age) || 0;
             updates.gender = editingMember.gender || 'male';
         }
-        onUpdateProfile(editingMember.id, updates);
+        onUpdateProfile(editingMember.id, updates, editorName);
         setEditingMember(null);
     };
 
     // 3rd Gen Form State
     const [new3rdName, setNew3rdName] = useState('');
     const [new3rdSpouse, setNew3rdSpouse] = useState('');
+    const [new3rdSpousePhoto, setNew3rdSpousePhoto] = useState('');
     const [new3rdWhatsapp, setNew3rdWhatsapp] = useState('');
     const [new3rdPhoto, setNew3rdPhoto] = useState('');
+    const [new3rdIsPet, setNew3rdIsPet] = useState(false);
 
     // 4th Gen Form State
     const [new4thName, setNew4thName] = useState('');
     const [new4thAge, setNew4thAge] = useState('');
     const [new4thGender, setNew4thGender] = useState('female');
+    const [new4thSpouse, setNew4thSpouse] = useState('');
+    const [new4thSpousePhoto, setNew4thSpousePhoto] = useState('');
     const [new4thWhatsapp, setNew4thWhatsapp] = useState('');
     const [new4thPhoto, setNew4thPhoto] = useState('');
+    const [new4thIsPet, setNew4thIsPet] = useState(false);
 
-    const handle3rdPhotoUpload = async (e) => {
-        const file = e.target.files[0];
+    const uploadFormPhoto = async (file, folder, fieldKey, onSuccess) => {
         if (!file) return;
-        if (window.storage) {
-            const storageRef = window.storage.ref(`gen3/${Date.now()}_${file.name}`);
-            const snap = await storageRef.put(file);
-            const url = await snap.ref.getDownloadURL();
-            setNew3rdPhoto(url);
-        } else {
-            const reader = new FileReader();
-            reader.onload = (ev) => setNew3rdPhoto(ev.target.result);
-            reader.readAsDataURL(file);
+        try {
+            setUploadingField(fieldKey);
+            if (window.storage) {
+                const storageRef = window.storage.ref(`${folder}/${Date.now()}_${file.name}`);
+                const snap = await storageRef.put(file);
+                const url = await snap.ref.getDownloadURL();
+                onSuccess(url);
+            } else {
+                await new Promise((resolve) => {
+                    const reader = new FileReader();
+                    reader.onload = (ev) => {
+                        onSuccess(ev.target.result);
+                        resolve();
+                    };
+                    reader.readAsDataURL(file);
+                });
+            }
+        } catch (err) {
+            console.error("Photo upload error:", err);
+            alert("Error uploading photo. Please try again.");
+        } finally {
+            setUploadingField(null);
         }
     };
 
-    const handle4thPhotoUpload = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        if (window.storage) {
-            const storageRef = window.storage.ref(`gen4/${Date.now()}_${file.name}`);
-            const snap = await storageRef.put(file);
-            const url = await snap.ref.getDownloadURL();
-            setNew4thPhoto(url);
-        } else {
-            const reader = new FileReader();
-            reader.onload = (ev) => setNew4thPhoto(ev.target.result);
-            reader.readAsDataURL(file);
-        }
+    const handle3rdPhotoUpload = (e) => {
+        uploadFormPhoto(e.target.files[0], 'gen3', 'new3rdPhoto', setNew3rdPhoto);
+    };
+
+    const handle3rdSpousePhotoUpload = (e) => {
+        uploadFormPhoto(e.target.files[0], 'gen3', 'new3rdSpousePhoto', setNew3rdSpousePhoto);
+    };
+
+    const handle4thPhotoUpload = (e) => {
+        uploadFormPhoto(e.target.files[0], 'gen4', 'new4thPhoto', setNew4thPhoto);
+    };
+
+    const handle4thSpousePhotoUpload = (e) => {
+        uploadFormPhoto(e.target.files[0], 'gen4', 'new4thSpousePhoto', setNew4thSpousePhoto);
+    };
+
+    const handleEditPhotoUpload = (e, field) => {
+        if (!editingMember) return;
+        const folder = editingMember.gen === 4 ? 'gen4' : 'gen3';
+        uploadFormPhoto(e.target.files[0], folder, `edit-${field}`, (url) => {
+            setEditingMember(prev => prev ? { ...prev, [field]: url } : prev);
+        });
     };
 
     const submit3rdGen = (e) => {
@@ -1584,13 +2052,17 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
         onAdd3rdGen({
             name: new3rdName,
             spouse: new3rdSpouse,
+            spousePhoto: new3rdSpousePhoto,
             whatsapp: new3rdWhatsapp,
-            photo: new3rdPhoto
-        });
+            photo: new3rdPhoto,
+            isPet: Boolean(new3rdIsPet)
+        }, editorName);
         setNew3rdName('');
         setNew3rdSpouse('');
+        setNew3rdSpousePhoto('');
         setNew3rdWhatsapp('');
         setNew3rdPhoto('');
+        setNew3rdIsPet(false);
         setShowAdd3rdModal(false);
     };
 
@@ -1601,19 +2073,25 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
             name: new4thName,
             age: new4thAge,
             gender: new4thGender,
+            spouse: new4thSpouse,
+            spousePhoto: new4thSpousePhoto,
             whatsapp: new4thWhatsapp,
-            photo: new4thPhoto
-        });
+            photo: new4thPhoto,
+            isPet: Boolean(new4thIsPet)
+        }, editorName);
         setNew4thName('');
         setNew4thAge('');
+        setNew4thSpouse('');
+        setNew4thSpousePhoto('');
         setNew4thWhatsapp('');
         setNew4thPhoto('');
+        setNew4thIsPet(false);
         setSelectedParentFor4th(null);
     };
 
     return (
-        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden my-8 animate-in fade-in zoom-in duration-200">
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/80 backdrop-blur-sm flex items-start justify-center p-2 sm:p-4">
+            <div className="bg-white rounded-3xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden my-auto animate-in fade-in zoom-in duration-200">
                 <div className="bg-gradient-to-r from-caribbean-dark to-tropical-900 text-white p-5 sm:p-6 relative">
                     <div className="flex items-center justify-between pb-3 mb-3 border-b border-white/10">
                         <button 
@@ -1647,8 +2125,8 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                             </span>
                         </div>
 
-                        {/* Spouse Avatar (if spouse exists) */}
-                        {sibling.spouse && (
+                        {/* Spouse Avatar (if spouse or spousePhoto exists) */}
+                        {(sibling.spouse || sibling.spousePhoto) && (
                             <>
                                 <div className="text-amber-400 font-serif-title text-xl font-bold">
                                     &
@@ -1657,7 +2135,7 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     <UniversalAvatar 
                                         person={{
                                             id: `${sibling.id}-spouse`,
-                                            name: sibling.spouse,
+                                            name: sibling.spouse || 'Spouse',
                                             photo: sibling.spousePhoto || '',
                                             relationship: `Spouse of ${sibling.name}`
                                         }} 
@@ -1674,13 +2152,18 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                         )}
 
                         <div className="flex-1 min-w-[200px]">
-                            <div className="flex items-center space-x-2">
+                            <div className="flex items-center space-x-2 flex-wrap">
                                 <span className="bg-amber-400 text-slate-900 text-xs font-bold px-2 py-0.5 rounded">
                                     Sibling #{sibling.order}
                                 </span>
                                 <span className="text-tropical-300 text-xs uppercase tracking-wider font-semibold">
                                     Branch Tree
                                 </span>
+                                {isWithinLast14Days(sibling.updatedAt) && (
+                                    <span className="text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 px-2 py-0.5 rounded-full">
+                                        New
+                                    </span>
+                                )}
                                 <button 
                                     type="button"
                                     onClick={() => setIsEditingSibling(!isEditingSibling)}
@@ -1692,8 +2175,11 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
 
                             {!isEditingSibling ? (
                                 <div>
-                                    <h3 className="text-2xl font-extrabold font-serif-title text-white mt-1 flex items-center gap-2">
+                                    <h3 className="text-2xl font-extrabold font-serif-title text-white mt-1 flex items-center gap-2 flex-wrap">
                                         <span>{sibling.name}</span>
+                                        {sibling.isPet && (
+                                            <i className="fa-solid fa-paw text-amber-300 text-base" title="Pet"></i>
+                                        )}
                                         {sibling.whatsapp && (
                                             <a 
                                                 href={`https://wa.me/${sibling.whatsapp.replace(/[^0-9]/g, '')}`} 
@@ -1709,6 +2195,11 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                         <i className="fa-solid fa-heart text-rose-400 mr-1"></i>
                                         {t.spouse}: <strong className="text-white">{sibling.spouse || t.noSpouse}</strong>
                                     </p>
+                                    {sibling.updatedAt && (
+                                        <p className="text-[10px] text-slate-400 mt-1">
+                                            Updated {formatUpdatedDate(sibling.updatedAt)}
+                                        </p>
+                                    )}
                                 </div>
                             ) : (
                                 <div className="mt-2 space-y-2 bg-slate-900/90 p-3 rounded-xl border border-amber-400/40">
@@ -1736,6 +2227,15 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                             placeholder="WhatsApp (e.g. +50499998888)"
                                             className="text-xs p-2 rounded bg-slate-800 text-white border border-slate-700 outline-none"
                                         />
+                                        <input 
+                                            type="text" 
+                                            value={editorName}
+                                            onChange={(e) => setEditorName(e.target.value)}
+                                            placeholder="Your Name (Editor)"
+                                            className="text-xs p-2 rounded bg-slate-800 text-white border border-slate-700 outline-none"
+                                        />
+                                    </div>
+                                    <div className="flex items-center justify-between flex-wrap gap-2 pt-1">
                                         <div className="flex items-center justify-end space-x-2">
                                             <button 
                                                 onClick={() => setIsEditingSibling(false)}
@@ -1760,149 +2260,222 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                 <div className="bg-slate-100 px-6 py-3 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
                     <div className="text-xs text-slate-600 font-medium">
                         <i className="fa-solid fa-sitemap text-tropical-600 mr-1.5"></i>
-                        3rd Generation Children & 4th Generation Great-Grandchildren
+                        3rd Generation Nietos & 4th Generation Bisnietos
                     </div>
                     <button 
                         onClick={() => setShowAdd3rdModal(true)}
                         className="bg-tropical-600 hover:bg-tropical-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition shadow flex items-center gap-1.5"
                     >
-                        <i className="fa-solid fa-plus"></i> Add 3rd Gen Child
+                        <i className="fa-solid fa-plus"></i> Add Nieto (3rd Gen)
                     </button>
                 </div>
 
-                <div className="p-6 max-h-[70vh] overflow-y-auto custom-scrollbar space-y-6">
+                <div className="p-4 sm:p-6 sm:max-h-[70vh] sm:overflow-y-auto custom-scrollbar space-y-6">
                     {(!sibling.children || sibling.children.length === 0) ? (
                         <div className="text-center py-12 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
                             <i className="fa-solid fa-users text-4xl text-slate-300 mb-2"></i>
-                            <p className="text-slate-600 font-semibold text-sm">No 3rd generation children recorded yet.</p>
-                            <p className="text-xs text-slate-400 mt-1">Click 'Add 3rd Gen Child' above to start building this branch!</p>
+                            <p className="text-slate-600 font-semibold text-sm">No 3rd generation nietos recorded yet.</p>
+                            <p className="text-xs text-slate-400 mt-1">Click 'Add Nieto (3rd Gen)' above to start building this branch!</p>
                         </div>
                     ) : (
                         <div className="space-y-6">
-                            {sibling.children.map((child) => (
-                                <div key={child.id} className="bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-sm relative">
-                                    <div className="absolute top-4 right-4 flex items-center space-x-1.5">
-                                        <button 
-                                            onClick={() => setEditingMember({ ...child, gen: 3 })}
-                                            title="Edit member details"
-                                            className="text-slate-400 hover:text-tropical-600 p-1.5 transition text-xs"
-                                        >
-                                            <i className="fa-solid fa-pen"></i>
-                                        </button>
-                                        <button 
-                                            onClick={() => onRequestDeleteMember(child.id, 3)}
-                                            title={t.deleteMember}
-                                            className="text-slate-400 hover:text-rose-600 p-1.5 transition text-xs"
-                                        >
-                                            <i className="fa-solid fa-trash"></i>
-                                        </button>
-                                    </div>
-
-                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
-                                        <div className="flex items-center space-x-4">
-                                            <UniversalAvatar 
-                                                person={child} 
-                                                onUpdatePhoto={onUpdatePhoto} 
-                                                onOpenPreview={onOpenPreview}
-                                                size="md" 
-                                                gender="male"
-                                            />
-                                            <div>
-                                                <span className="text-[10px] font-bold bg-tropical-100 text-tropical-800 px-2 py-0.5 rounded-full uppercase tracking-wider">
-                                                    3rd Generation (Nieto)
-                                                </span>
-                                                <h4 className="font-bold text-slate-900 text-base mt-0.5 flex items-center gap-2">
-                                                    <span>{child.name}</span>
-                                                    {child.whatsapp && (
-                                                        <a 
-                                                            href={`https://wa.me/${child.whatsapp.replace(/[^0-9]/g, '')}`} 
-                                                            target="_blank" 
-                                                            rel="noopener noreferrer"
-                                                            className="text-emerald-500 hover:text-emerald-600 text-xs"
-                                                            title={t.whatsappContact}
-                                                        >
-                                                            <i className="fa-brands fa-whatsapp"></i>
-                                                        </a>
-                                                    )}
-                                                </h4>
-                                                {child.spouse ? (
-                                                    <div className="flex items-center space-x-3 text-xs text-slate-500 mt-0.5">
-                                                        <span><i className="fa-solid fa-heart text-rose-400 text-[10px]"></i> {t.spouse}: {child.spouse}</span>
-                                                    </div>
-                                                ) : (
-                                                    <span className="text-xs text-slate-400 italic">{t.noSpouse}</span>
-                                                )}
-                                            </div>
+                            {sibling.children.map((child) => {
+                                const childIsNew = isWithinLast14Days(child.updatedAt);
+                                const nonPetBisnietosCount = child.children ? child.children.filter(gc => !gc.isPet).length : 0;
+                                return (
+                                    <div key={child.id} className="bg-slate-50 border border-slate-200 rounded-2xl p-5 shadow-sm relative">
+                                        <div className="absolute top-4 right-4 flex items-center space-x-1.5">
+                                            <button 
+                                                onClick={() => setEditingMember({ ...child, gen: 3 })}
+                                                title="Edit member details"
+                                                className="text-slate-400 hover:text-tropical-600 p-1.5 transition text-xs"
+                                            >
+                                                <i className="fa-solid fa-pen"></i>
+                                            </button>
+                                            <button 
+                                                onClick={() => onRequestDeleteMember(child.id, 3)}
+                                                title={t.deleteMember}
+                                                className="text-slate-400 hover:text-rose-600 p-1.5 transition text-xs"
+                                            >
+                                                <i className="fa-solid fa-trash"></i>
+                                            </button>
                                         </div>
 
-                                        <button 
-                                            onClick={() => setSelectedParentFor4th(child.id)}
-                                            className="bg-amber-500 hover:bg-amber-600 text-slate-900 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-sm flex items-center justify-center gap-1.5 self-start sm:self-center"
-                                        >
-                                            <i className="fa-solid fa-baby"></i> Add 4th Gen (Bisnieto)
-                                        </button>
-                                    </div>
-
-                                    <div className="mt-4 pl-4 sm:pl-6 border-l-2 border-amber-300 space-y-3">
-                                        <h5 className="text-xs font-bold text-amber-700 uppercase tracking-wider flex items-center gap-1">
-                                            <i className="fa-solid fa-child-reaching text-amber-500"></i>
-                                            4th Generation Great-Grandchildren ({child.children ? child.children.length : 0})
-                                        </h5>
-
-                                        {(!child.children || child.children.length === 0) ? (
-                                            <p className="text-xs text-slate-400 italic">No 4th generation children added yet under {child.name}.</p>
-                                        ) : (
-                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                                {child.children.map(gchild => (
-                                                    <div key={gchild.id} className="bg-white border border-slate-200 rounded-xl p-3 flex items-center justify-between shadow-sm relative group">
-                                                        <div className="flex items-center space-x-3">
-                                                            <UniversalAvatar 
-                                                                person={gchild} 
-                                                                onUpdatePhoto={onUpdatePhoto} 
-                                                                onOpenPreview={onOpenPreview}
-                                                                size="sm" 
-                                                                gender={gchild.gender || 'female'}
-                                                            />
-                                                            <div>
-                                                                <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                                                                    <span>{gchild.name}</span>
-                                                                    {gchild.whatsapp && (
-                                                                        <a 
-                                                                            href={`https://wa.me/${gchild.whatsapp.replace(/[^0-9]/g, '')}`} 
-                                                                            target="_blank" 
-                                                                            rel="noopener noreferrer"
-                                                                            className="text-emerald-500 text-xs"
-                                                                        >
-                                                                            <i className="fa-brands fa-whatsapp"></i>
-                                                                        </a>
-                                                                    )}
-                                                                </p>
-                                                                <span className="text-[10px] text-slate-500 font-medium">Age: {gchild.age || 'N/A'} yrs</span>
-                                                            </div>
-                                                        </div>
-                                                        <div className="flex items-center space-x-1">
-                                                            <button 
-                                                                onClick={() => setEditingMember({ ...gchild, gen: 4 })}
-                                                                className="text-slate-300 hover:text-tropical-600 transition p-1"
-                                                                title="Edit details"
-                                                            >
-                                                                <i className="fa-solid fa-pen text-xs"></i>
-                                                            </button>
-                                                            <button 
-                                                                onClick={() => onRequestDeleteMember(gchild.id, 4)}
-                                                                className="text-slate-300 hover:text-rose-600 transition p-1"
-                                                                title={t.deleteMember}
-                                                            >
-                                                                <i className="fa-solid fa-trash text-xs"></i>
-                                                            </button>
-                                                        </div>
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-200">
+                                            <div className="flex items-center space-x-4">
+                                                <div className="flex items-center gap-1.5 shrink-0">
+                                                    <UniversalAvatar 
+                                                        person={child} 
+                                                        onUpdatePhoto={onUpdatePhoto} 
+                                                        onOpenPreview={onOpenPreview}
+                                                        size="md" 
+                                                        gender="male"
+                                                    />
+                                                    {child.spousePhoto && (
+                                                        <UniversalAvatar 
+                                                            person={{
+                                                                id: `${child.id}-spouse`,
+                                                                name: child.spouse || 'Spouse',
+                                                                photo: child.spousePhoto,
+                                                                relationship: `Spouse of ${child.name}`
+                                                            }} 
+                                                            onUpdatePhoto={onUpdatePhoto} 
+                                                            onOpenPreview={onOpenPreview}
+                                                            size="md" 
+                                                            gender="female"
+                                                        />
+                                                    )}
+                                                </div>
+                                                <div>
+                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                        <span className="text-[10px] font-bold bg-tropical-100 text-tropical-800 px-2 py-0.5 rounded-full uppercase tracking-wider">
+                                                            Nieto (3rd Gen)
+                                                        </span>
+                                                        {childIsNew && (
+                                                            <span className="text-[10px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded-full">
+                                                                New
+                                                            </span>
+                                                        )}
                                                     </div>
-                                                ))}
+                                                    <h4 className="font-bold text-slate-900 text-base mt-0.5 flex items-center gap-2 flex-wrap">
+                                                        <span>{child.name}</span>
+                                                        {child.isPet && (
+                                                            <i className="fa-solid fa-paw text-amber-600 text-xs" title="Pet"></i>
+                                                        )}
+                                                        {child.whatsapp && (
+                                                            <a 
+                                                                href={`https://wa.me/${child.whatsapp.replace(/[^0-9]/g, '')}`} 
+                                                                target="_blank" 
+                                                                rel="noopener noreferrer"
+                                                                className="text-emerald-500 hover:text-emerald-600 text-xs"
+                                                                title={t.whatsappContact}
+                                                            >
+                                                                <i className="fa-brands fa-whatsapp"></i>
+                                                            </a>
+                                                        )}
+                                                    </h4>
+                                                    {child.spouse ? (
+                                                        <div className="flex items-center space-x-3 text-xs text-slate-500 mt-0.5">
+                                                            <span><i className="fa-solid fa-heart text-rose-400 text-[10px]"></i> {t.spouse}: {child.spouse}</span>
+                                                        </div>
+                                                    ) : (
+                                                        <span className="text-xs text-slate-400 italic">{t.noSpouse}</span>
+                                                    )}
+                                                    {child.updatedAt && (
+                                                        <p className="text-[10px] text-slate-400 mt-1">
+                                                            Updated {formatUpdatedDate(child.updatedAt)}
+                                                        </p>
+                                                    )}
+                                                </div>
                                             </div>
-                                        )}
+
+                                            <button 
+                                                onClick={() => setSelectedParentFor4th(child.id)}
+                                                className="bg-amber-500 hover:bg-amber-600 text-slate-900 px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-sm flex items-center justify-center gap-1.5 self-start sm:self-center"
+                                            >
+                                                <i className="fa-solid fa-baby"></i> Add Bisnieto (4th Gen)
+                                            </button>
+                                        </div>
+
+                                        <div className="mt-4 pl-4 sm:pl-6 border-l-2 border-amber-300 space-y-3">
+                                            <h5 className="text-xs font-bold text-amber-700 uppercase tracking-wider flex items-center gap-1">
+                                                <i className="fa-solid fa-child-reaching text-amber-500"></i>
+                                                Bisnietos (4th Gen) ({nonPetBisnietosCount})
+                                            </h5>
+
+                                            {(!child.children || child.children.length === 0) ? (
+                                                <p className="text-xs text-slate-400 italic">No 4th generation bisnietos added yet under {child.name}.</p>
+                                            ) : (
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                    {child.children.map(gchild => {
+                                                        const gchildIsNew = isWithinLast14Days(gchild.updatedAt);
+                                                        return (
+                                                            <div key={gchild.id} className="bg-white border border-slate-200 rounded-xl p-3 flex items-center justify-between shadow-sm relative group gap-2">
+                                                                <div className="flex items-center space-x-2.5 min-w-0">
+                                                                    <div className="flex items-center gap-1 shrink-0">
+                                                                        <UniversalAvatar 
+                                                                            person={gchild} 
+                                                                            onUpdatePhoto={onUpdatePhoto} 
+                                                                            onOpenPreview={onOpenPreview}
+                                                                            size="sm" 
+                                                                            gender={gchild.gender || 'female'}
+                                                                        />
+                                                                        {gchild.spousePhoto && (
+                                                                            <UniversalAvatar 
+                                                                                person={{
+                                                                                    id: `${gchild.id}-spouse`,
+                                                                                    name: gchild.spouse || 'Spouse',
+                                                                                    photo: gchild.spousePhoto,
+                                                                                    relationship: `Spouse of ${gchild.name}`
+                                                                                }} 
+                                                                                onUpdatePhoto={onUpdatePhoto} 
+                                                                                onOpenPreview={onOpenPreview}
+                                                                                size="sm" 
+                                                                                gender={gchild.gender === 'male' ? 'female' : 'male'}
+                                                                            />
+                                                                        )}
+                                                                    </div>
+                                                                    <div className="min-w-0">
+                                                                        <p className="text-xs font-bold text-slate-900 flex items-center gap-1 flex-wrap">
+                                                                            <span className="truncate">{gchild.name}</span>
+                                                                            {gchild.isPet && (
+                                                                                <i className="fa-solid fa-paw text-amber-600 text-[10px]" title="Pet"></i>
+                                                                            )}
+                                                                            {gchildIsNew && (
+                                                                                <span className="text-[9px] font-bold bg-emerald-100 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded-full">
+                                                                                    New
+                                                                                </span>
+                                                                            )}
+                                                                            {gchild.whatsapp && (
+                                                                                <a 
+                                                                                    href={`https://wa.me/${gchild.whatsapp.replace(/[^0-9]/g, '')}`} 
+                                                                                    target="_blank" 
+                                                                                    rel="noopener noreferrer"
+                                                                                    className="text-emerald-500 text-xs"
+                                                                                >
+                                                                                    <i className="fa-brands fa-whatsapp"></i>
+                                                                                </a>
+                                                                            )}
+                                                                        </p>
+                                                                        <span className="text-[10px] text-slate-500 font-medium block">Age: {gchild.age || 'N/A'} yrs</span>
+                                                                        {gchild.spouse && (
+                                                                            <span className="text-[10px] text-slate-500 block truncate">
+                                                                                <i className="fa-solid fa-heart text-rose-400 text-[9px] mr-1"></i>
+                                                                                {gchild.spouse}
+                                                                            </span>
+                                                                        )}
+                                                                        {gchild.updatedAt && (
+                                                                            <span className="text-[10px] text-slate-400 block">
+                                                                                Updated {formatUpdatedDate(gchild.updatedAt)}
+                                                                            </span>
+                                                                        )}
+                                                                    </div>
+                                                                </div>
+                                                                <div className="flex items-center space-x-1 shrink-0">
+                                                                    <button 
+                                                                        onClick={() => setEditingMember({ ...gchild, gen: 4 })}
+                                                                        className="text-slate-300 hover:text-tropical-600 transition p-1"
+                                                                        title="Edit details"
+                                                                    >
+                                                                        <i className="fa-solid fa-pen text-xs"></i>
+                                                                    </button>
+                                                                    <button 
+                                                                        onClick={() => onRequestDeleteMember(gchild.id, 4)}
+                                                                        className="text-slate-300 hover:text-rose-600 transition p-1"
+                                                                        title={t.deleteMember}
+                                                                    >
+                                                                        <i className="fa-solid fa-trash text-xs"></i>
+                                                                    </button>
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+                                        </div>
                                     </div>
-                                </div>
-                            ))}
+                                );
+                            })}
                         </div>
                     )}
                 </div>
@@ -1920,11 +2493,11 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
             {/* EDIT DESCENDANT MODAL (3RD / 4TH GEN) */}
             {editingMember && (
                 <div className="fixed inset-0 z-[60] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in duration-150">
+                    <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in duration-150 max-h-[90vh] overflow-y-auto custom-scrollbar">
                         <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-4">
                             <h3 className="text-lg font-bold text-slate-900 font-serif-title flex items-center gap-2">
                                 <i className="fa-solid fa-user-pen text-tropical-600"></i>
-                                {editingMember.gen === 3 ? 'Edit 3rd Gen (Nieto)' : 'Edit 4th Gen (Bisnieto)'}
+                                {editingMember.gen === 3 ? 'Edit Nieto (3rd Gen)' : 'Edit Bisnieto (4th Gen)'}
                             </h3>
                             <button 
                                 onClick={() => setEditingMember(null)}
@@ -1946,16 +2519,25 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                 />
                             </div>
 
-                            {editingMember.gen === 3 && (
-                                <div>
-                                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse Name</label>
-                                    <input 
-                                        type="text" 
-                                        value={editingMember.spouse || ''}
-                                        onChange={(e) => setEditingMember({ ...editingMember, spouse: e.target.value })}
-                                        className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
-                                    />
-                                </div>
+                            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 bg-slate-50 p-2.5 rounded-xl border border-slate-200 cursor-pointer">
+                                <input 
+                                    type="checkbox"
+                                    checked={Boolean(editingMember.isPet)}
+                                    onChange={(e) => setEditingMember({ ...editingMember, isPet: e.target.checked })}
+                                    className="rounded border-slate-300 accent-amber-500"
+                                />
+                                <span>🐾 This is a pet, not a person</span>
+                            </label>
+                            {!editingMember.isPet && (
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Name (Optional)</label>
+                                <input 
+                                    type="text" 
+                                    value={editingMember.spouse || ''}
+                                    onChange={(e) => setEditingMember({ ...editingMember, spouse: e.target.value })}
+                                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
+                                />
+                            </div>
                             )}
 
                             {editingMember.gen === 4 && (
@@ -1995,6 +2577,51 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                 />
                             </div>
 
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Photo Upload</label>
+                                <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    onChange={(e) => handleEditPhotoUpload(e, 'photo')}
+                                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-tropical-50 file:text-tropical-700 hover:file:bg-tropical-100"
+                                />
+                                {uploadingField === 'edit-photo' && (
+                                    <p className="text-[11px] text-tropical-600 mt-1">Uploading photo...</p>
+                                )}
+                                {editingMember.photo && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={editingMember.photo} alt="Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setEditingMember({ ...editingMember, photo: '' })} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+
+                            {!editingMember.isPet && (
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Photo Upload</label>
+                                <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    onChange={(e) => handleEditPhotoUpload(e, 'spousePhoto')}
+                                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100"
+                                />
+                                {uploadingField === 'edit-spousePhoto' && (
+                                    <p className="text-[11px] text-pink-600 mt-1">Uploading spouse photo...</p>
+                                )}
+                                {editingMember.spousePhoto && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={editingMember.spousePhoto} alt="Spouse Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setEditingMember({ ...editingMember, spousePhoto: '' })} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+                            )}
+
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Your Name (Editor)</label>
+                                <input 
+                                    type="text" 
+                                    value={editorName}
+                                    onChange={(e) => setEditorName(e.target.value)}
+                                    placeholder="e.g. Liliana Mandujano (optional)"
+                                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
+                                />
+                            </div>
+
                             <div className="flex justify-end space-x-2 pt-2">
                                 <button 
                                     type="button"
@@ -2005,7 +2632,8 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                 </button>
                                 <button 
                                     type="submit"
-                                    className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-tropical-600 hover:bg-tropical-700 shadow"
+                                    disabled={Boolean(uploadingField)}
+                                    className="px-5 py-2 rounded-xl text-xs font-bold text-white bg-tropical-600 hover:bg-tropical-700 shadow disabled:opacity-60"
                                 >
                                     {t.saveChanges}
                                 </button>
@@ -2015,14 +2643,14 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                 </div>
             )}
 
-            {/* SUB-MODAL: ADD 3RD GEN */}
+            {/* SUB-MODAL: ADD 3RD GEN NIETO */}
             {showAdd3rdModal && (
                 <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto custom-scrollbar">
                         <h3 className="text-lg font-bold text-slate-900 font-serif-title mb-1">
-                            Add 3rd Gen Child (Grandchild)
+                            Add 3rd Gen Nieto
                         </h3>
-                        <p className="text-xs text-slate-500 mb-4">Adding child under {sibling.name}</p>
+                        <p className="text-xs text-slate-500 mb-4">Adding nieto under {sibling.name}</p>
                         
                         <form onSubmit={submit3rdGen} className="space-y-4">
                             <div>
@@ -2036,8 +2664,18 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
                                 />
                             </div>
+                            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 bg-slate-50 p-2.5 rounded-xl border border-slate-200 cursor-pointer">
+                                <input 
+                                    type="checkbox"
+                                    checked={new3rdIsPet}
+                                    onChange={(e) => setNew3rdIsPet(e.target.checked)}
+                                    className="rounded border-slate-300 accent-amber-500"
+                                />
+                                <span>🐾 This is a pet, not a person</span>
+                            </label>
+                            {!new3rdIsPet && (
                             <div>
-                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse Name (Optional)</label>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Name (Optional)</label>
                                 <input 
                                     type="text" 
                                     value={new3rdSpouse}
@@ -2046,6 +2684,7 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
                                 />
                             </div>
+                            )}
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 uppercase mb-1">WhatsApp Number (Optional)</label>
                                 <input 
@@ -2064,9 +2703,40 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     onChange={handle3rdPhotoUpload}
                                     className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-tropical-50 file:text-tropical-700 hover:file:bg-tropical-100"
                                 />
-                                {new3rdPhoto && (
-                                    <img src={new3rdPhoto} alt="Preview" className="w-12 h-12 rounded-full object-cover mt-2 border" />
+                                {uploadingField === 'new3rdPhoto' && (
+                                    <p className="text-[11px] text-tropical-600 mt-1">Uploading photo...</p>
                                 )}
+                                {new3rdPhoto && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={new3rdPhoto} alt="Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setNew3rdPhoto('')} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+                            {!new3rdIsPet && (
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Photo Upload</label>
+                                <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    onChange={handle3rdSpousePhotoUpload}
+                                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100"
+                                />
+                                {uploadingField === 'new3rdSpousePhoto' && (
+                                    <p className="text-[11px] text-pink-600 mt-1">Uploading spouse photo...</p>
+                                )}
+                                {new3rdSpousePhoto && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={new3rdSpousePhoto} alt="Spouse Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setNew3rdSpousePhoto('')} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+                            )}
+
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Your Name (Editor)</label>
+                                <input 
+                                    type="text" 
+                                    value={editorName}
+                                    onChange={(e) => setEditorName(e.target.value)}
+                                    placeholder="e.g. Liliana Mandujano (optional)"
+                                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-tropical-500 outline-none"
+                                />
                             </div>
 
                             <div className="flex justify-end space-x-2 pt-2">
@@ -2079,9 +2749,10 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                 </button>
                                 <button 
                                     type="submit"
-                                    className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-tropical-600 hover:bg-tropical-700 shadow"
+                                    disabled={Boolean(uploadingField)}
+                                    className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-tropical-600 hover:bg-tropical-700 shadow disabled:opacity-60"
                                 >
-                                    Save Child
+                                    Save Nieto
                                 </button>
                             </div>
                         </form>
@@ -2089,12 +2760,12 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                 </div>
             )}
 
-            {/* SUB-MODAL: ADD 4TH GEN */}
+            {/* SUB-MODAL: ADD 4TH GEN BISNIETO */}
             {selectedParentFor4th && (
                 <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4">
-                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
+                    <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto custom-scrollbar">
                         <h3 className="text-lg font-bold text-slate-900 font-serif-title mb-1">
-                            Add 4th Gen Great-Grandchild
+                            Add 4th Gen Bisnieto
                         </h3>
                         <p className="text-xs text-slate-500 mb-4">Adding bisnieto/bisnieta</p>
                         
@@ -2136,6 +2807,27 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     </select>
                                 </div>
                             </div>
+                            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 bg-slate-50 p-2.5 rounded-xl border border-slate-200 cursor-pointer">
+                                <input 
+                                    type="checkbox"
+                                    checked={new4thIsPet}
+                                    onChange={(e) => setNew4thIsPet(e.target.checked)}
+                                    className="rounded border-slate-300 accent-amber-500"
+                                />
+                                <span>🐾 This is a pet, not a person</span>
+                            </label>
+                            {!new4thIsPet && (
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Name (Optional)</label>
+                                <input 
+                                    type="text" 
+                                    value={new4thSpouse}
+                                    onChange={(e) => setNew4thSpouse(e.target.value)}
+                                    placeholder="e.g. Spouse or Partner name"
+                                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 outline-none"
+                                />
+                            </div>
+                            )}
                             <div>
                                 <label className="block text-xs font-bold text-slate-700 uppercase mb-1">WhatsApp Number (Optional)</label>
                                 <input 
@@ -2154,9 +2846,40 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                     onChange={handle4thPhotoUpload}
                                     className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-amber-50 file:text-amber-700 hover:file:bg-amber-100"
                                 />
-                                {new4thPhoto && (
-                                    <img src={new4thPhoto} alt="Preview" className="w-12 h-12 rounded-full object-cover mt-2 border" />
+                                {uploadingField === 'new4thPhoto' && (
+                                    <p className="text-[11px] text-amber-600 mt-1">Uploading photo...</p>
                                 )}
+                                {new4thPhoto && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={new4thPhoto} alt="Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setNew4thPhoto('')} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+                            {!new4thIsPet && (
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Spouse/Partner Photo Upload</label>
+                                <input 
+                                    type="file" 
+                                    accept="image/*" 
+                                    onChange={handle4thSpousePhotoUpload}
+                                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-pink-50 file:text-pink-700 hover:file:bg-pink-100"
+                                />
+                                {uploadingField === 'new4thSpousePhoto' && (
+                                    <p className="text-[11px] text-pink-600 mt-1">Uploading spouse photo...</p>
+                                )}
+                                {new4thSpousePhoto && (
+                                    <div className="flex items-center gap-3 mt-2"><img src={new4thSpousePhoto} alt="Spouse Preview" className="w-12 h-12 rounded-full object-cover border" /><button type="button" onClick={() => setNew4thSpousePhoto('')} className="text-[11px] font-semibold text-red-600 hover:underline">Remove photo</button></div>
+                                )}
+                            </div>
+                            )}
+
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">Your Name (Editor)</label>
+                                <input 
+                                    type="text" 
+                                    value={editorName}
+                                    onChange={(e) => setEditorName(e.target.value)}
+                                    placeholder="e.g. Liliana Mandujano (optional)"
+                                    className="w-full text-xs p-2.5 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 outline-none"
+                                />
                             </div>
 
                             <div className="flex justify-end space-x-2 pt-2">
@@ -2169,7 +2892,8 @@ function BranchDrillDownModal({ sibling, onClose, onUpdatePhoto, onOpenPreview, 
                                 </button>
                                 <button 
                                     type="submit"
-                                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-500 shadow"
+                                    disabled={Boolean(uploadingField)}
+                                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-900 bg-amber-400 hover:bg-amber-500 shadow disabled:opacity-60"
                                 >
                                     Save Bisnieto
                                 </button>
@@ -2201,16 +2925,22 @@ function ResortCostEstimatorView({ familyData, t }) {
             let childrenUnder14 = 0;
 
             allSiblings.forEach(sib => {
-                adults += 1;
-                if (sib.spouse) adults += 1;
+                if (!sib.isPet) {
+                    adults += 1;
+                    if (sib.spouse) adults += 1;
+                }
                 if (sib.children) {
                     sib.children.forEach(c => {
-                        adults += 1;
-                        if (c.spouse) adults += 1;
+                        if (!c.isPet) {
+                            adults += 1;
+                            if (c.spouse) adults += 1;
+                        }
                         if (c.children) {
                             c.children.forEach(gc => {
-                                if (gc.age <= 14) childrenUnder14 += 1;
-                                else adults += 1;
+                                if (!gc.isPet) {
+                                    if (gc.age <= 14) childrenUnder14 += 1;
+                                    else adults += 1;
+                                }
                             });
                         }
                     });
@@ -2221,18 +2951,22 @@ function ResortCostEstimatorView({ familyData, t }) {
         } else {
             const sib = allSiblings.find(s => s.id === selectedBranchId);
             if (sib) {
-                let adults = 1;
-                if (sib.spouse) adults += 1;
+                let adults = sib.isPet ? 0 : 1;
+                if (!sib.isPet && sib.spouse) adults += 1;
                 let childrenUnder14 = 0;
 
                 if (sib.children) {
                     sib.children.forEach(c => {
-                        adults += 1;
-                        if (c.spouse) adults += 1;
+                        if (!c.isPet) {
+                            adults += 1;
+                            if (c.spouse) adults += 1;
+                        }
                         if (c.children) {
                             c.children.forEach(gc => {
-                                if (gc.age <= 14) childrenUnder14 += 1;
-                                else adults += 1;
+                                if (!gc.isPet) {
+                                    if (gc.age <= 14) childrenUnder14 += 1;
+                                    else adults += 1;
+                                }
                             });
                         }
                     });
