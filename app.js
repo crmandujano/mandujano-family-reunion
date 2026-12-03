@@ -1,5 +1,5 @@
 const ReactObj = window.React || React;
-const { useState, useEffect, useMemo, useRef } = ReactObj;
+const { useState, useEffect, useMemo, useRef, createContext, useContext } = ReactObj;
 
 // --- ACTIVITY & DATE HELPERS ---
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
@@ -57,12 +57,69 @@ function getSavedEditorName() {
     }
 }
 
+
 function persistEditorName(name) {
     try {
         if (name && name.trim()) {
             localStorage.setItem('mandujano_editor_name', name.trim());
         }
     } catch (_) {}
+}
+
+// --- FAMILY TREE CACHE (avoids flashing AI Studio placeholder photos) ---
+const FAMILY_TREE_CACHE_KEY = 'familyTreeCache_v1';
+const TREE_LOAD_TIMEOUT_MS = 4000;
+const TreeLoadContext = createContext(true);
+
+function getSeedFamilyTree() {
+    return {
+        patriarch: INITIAL_FAMILY_DATA.patriarch,
+        matriarch: INITIAL_FAMILY_DATA.matriarch,
+        sisters: INITIAL_FAMILY_DATA.sisters,
+        brothers: INITIAL_FAMILY_DATA.brothers
+    };
+}
+
+function readFamilyTreeCache() {
+    try {
+        const raw = localStorage.getItem(FAMILY_TREE_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (!parsed.patriarch || !parsed.matriarch || !Array.isArray(parsed.sisters) || !Array.isArray(parsed.brothers)) {
+            return null;
+        }
+        return {
+            patriarch: parsed.patriarch,
+            matriarch: parsed.matriarch,
+            sisters: parsed.sisters,
+            brothers: parsed.brothers
+        };
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeFamilyTreeCache(tree) {
+    try {
+        if (!tree) return;
+        localStorage.setItem(FAMILY_TREE_CACHE_KEY, JSON.stringify({
+            patriarch: tree.patriarch,
+            matriarch: tree.matriarch,
+            sisters: tree.sisters,
+            brothers: tree.brothers
+        }));
+    } catch (_) {
+        // Ignore quota or private-mode errors
+    }
+}
+
+function isUsableTreePhoto(url) {
+    if (!url || typeof url !== 'string') return false;
+    const value = url.trim();
+    if (!value) return false;
+    // Never render AI Studio / seed stock photos as if they were real uploads
+    return !/unsplash\.com|randomuser\.me|pravatar\.cc|picsum\.photos|loremflickr\.com/i.test(value);
 }
 
 // --- MAIN APP COMPONENT ---
@@ -75,12 +132,8 @@ function App() {
     const [previewAvatarPerson, setPreviewAvatarPerson] = useState(null);
 
     // Separate State Slices for Decoupled Architecture
-    const [familyTree, setFamilyTree] = useState({
-        patriarch: INITIAL_FAMILY_DATA.patriarch,
-        matriarch: INITIAL_FAMILY_DATA.matriarch,
-        sisters: INITIAL_FAMILY_DATA.sisters,
-        brothers: INITIAL_FAMILY_DATA.brothers
-    });
+    const [familyTree, setFamilyTree] = useState(() => readFamilyTreeCache() || getSeedFamilyTree());
+    const [treeLoaded, setTreeLoaded] = useState(() => Boolean(readFamilyTreeCache()));
     const [rsvps, setRsvps] = useState(INITIAL_FAMILY_DATA.rsvps || []);
     const [messages, setMessages] = useState(INITIAL_FAMILY_DATA.messages || []);
     const [memories, setMemories] = useState(INITIAL_FAMILY_DATA.memories || []);
@@ -116,9 +169,12 @@ function App() {
 
     // --- 1. REAL-TIME FIRESTORE LISTENERS ---
     useEffect(() => {
+        const safetyTimer = setTimeout(() => setTreeLoaded(true), TREE_LOAD_TIMEOUT_MS);
+
         if (!window.db) {
             console.warn("Firestore not detected, operating in offline/local mode.");
-            return;
+            setTreeLoaded(true);
+            return () => clearTimeout(safetyTimer);
         }
 
         const unsubs = [];
@@ -129,14 +185,20 @@ function App() {
             treeRef.onSnapshot((docSnap) => {
                 if (docSnap && docSnap.exists) {
                     const data = docSnap.data();
-                    setFamilyTree({
+                    const nextTree = {
                         patriarch: data.patriarch || INITIAL_FAMILY_DATA.patriarch,
                         matriarch: data.matriarch || INITIAL_FAMILY_DATA.matriarch,
                         sisters: data.sisters || INITIAL_FAMILY_DATA.sisters,
                         brothers: data.brothers || INITIAL_FAMILY_DATA.brothers
-                    });
+                    };
+                    setFamilyTree(nextTree);
+                    writeFamilyTreeCache(nextTree);
                 }
-            }, (err) => console.error("Tree sync error:", err))
+                setTreeLoaded(true);
+            }, (err) => {
+                console.error("Tree sync error:", err);
+                setTreeLoaded(true);
+            })
         );
 
         // B. RSVPs Independent Collection Listener
@@ -192,7 +254,10 @@ function App() {
             })
             .catch(() => {});
 
-        return () => unsubs.forEach(unsub => unsub());
+        return () => {
+            clearTimeout(safetyTimer);
+            unsubs.forEach(unsub => unsub());
+        };
     }, []);
 
     // Combine slices for views requiring unified data
@@ -206,6 +271,7 @@ function App() {
     // Save Lineage Tree Helper
     const saveTreeToCloud = async (newTree) => {
         setFamilyTree(newTree);
+        writeFamilyTreeCache(newTree);
         if (window.db) {
             try {
                 setIsSyncing(true);
@@ -796,6 +862,7 @@ function App() {
     const { patriarch, matriarch } = familyTree;
 
     return (
+        <TreeLoadContext.Provider value={treeLoaded}>
         <div className="min-h-screen flex flex-col">
             {/* TOAST NOTIFICATION */}
             {toastState && (
@@ -1235,7 +1302,7 @@ function App() {
 
                         <div className="relative max-h-[70vh] bg-black flex items-center justify-center p-2">
                             <img 
-                                src={previewAvatarPerson.photo || getDefaultAvatar(previewAvatarPerson.name, previewAvatarPerson.gender || 'female')} 
+                                src={(treeLoaded && isUsableTreePhoto(previewAvatarPerson.photo)) ? previewAvatarPerson.photo : getDefaultAvatar(previewAvatarPerson.name, previewAvatarPerson.gender || 'female')} 
                                 alt={previewAvatarPerson.name} 
                                 className="max-h-[70vh] w-auto max-w-full object-contain rounded-2xl"
                             />
@@ -1312,6 +1379,7 @@ function App() {
                 onClose={() => setIsBackupModalOpen(false)} 
             />
         </div>
+        </TreeLoadContext.Provider>
     );
 }
 
@@ -1627,6 +1695,7 @@ function AvatarCropperModal({ imageSrc, onCropComplete, onCancel }) {
 
 // --- UNIVERSAL AVATAR WITH PROPORTIONAL CAMERA BADGE & CROPPER ---
 function UniversalAvatar({ person, onUpdatePhoto, onOpenPreview, size = 'md', className = '', gender = 'female' }) {
+    const treeLoaded = useContext(TreeLoadContext);
     const fileInputRef = useRef(null);
     const [uploading, setUploading] = useState(false);
     const [rawImageSource, setRawImageSource] = useState(null);
@@ -1683,7 +1752,7 @@ function UniversalAvatar({ person, onUpdatePhoto, onOpenPreview, size = 'md', cl
         xl: 'w-8 h-8 text-sm bottom-0 right-0 border-2'
     };
 
-    const imgSrc = person.photo || getDefaultAvatar(person.name, gender);
+    const imgSrc = (treeLoaded && isUsableTreePhoto(person.photo)) ? person.photo : getDefaultAvatar(person.name, gender);
 
     return (
         <div className={`relative inline-flex items-center justify-center shrink-0 ${className}`}>
